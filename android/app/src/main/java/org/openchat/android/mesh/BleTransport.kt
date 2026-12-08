@@ -14,6 +14,9 @@ import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
+import android.bluetooth.le.AdvertisingSet
+import android.bluetooth.le.AdvertisingSetCallback
+import android.bluetooth.le.AdvertisingSetParameters
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
@@ -24,18 +27,54 @@ import android.os.Handler
 import android.os.ParcelUuid
 import android.os.PowerManager
 import android.util.Log
+import androidx.annotation.RequiresApi
 import java.util.UUID
+
+/** Privacy-safe runtime telemetry for BLE troubleshooting (never includes keys, names, or full MACs). */
+data class BleDiagnostics(
+    val enabled: Boolean,
+    val running: Boolean,
+    val multiAdvSupported: Boolean,
+    val hasAdvertiser: Boolean,
+    val hasScanner: Boolean,
+    val serverOpen: Boolean,
+    val serviceAdded: Boolean,
+    val advertisingActive: Boolean,
+    val advertiseMode: String,
+    val lastAdvertiseError: String,
+    val scanning: Boolean,
+    val unfilteredScan: Boolean,
+    val scanMode: String,
+    val lastScanError: String,
+    val rawScanPackets: Long,
+    val matchedScanPackets: Long,
+    val centralLinks: Int,
+    val peripheralLinks: Int,
+    val connectingCount: Int,
+)
 
 /**
  * BLE link layer (docs/protocol-spec.md §1). Every device hosts the mesh GATT
  * service and also scans for and connects to others. Each connection becomes
  * one MeshEngine link. All engine calls happen on [handler]'s thread.
+ *
+ * Hardened for HarmonyOS / DroiTong Android containers as well as stock Android
+ * and iOS interoperability:
+ * - Fault-isolated startup: GATT server or advertiser failures never block scanning.
+ * - Unfiltered foreground scanning with software 128-bit UUID matching ([BleScanMatcher]),
+ *   bypassing Huawei/HarmonyOS/container hardware 128-bit `ScanFilter` bugs; switches back
+ *   to hardware-filtered scanning while the screen is off.
+ * - Starts advertising after `onServiceAdded` (with safety timeout), progressive fallback
+ *   through legacy & API-26 `AdvertisingSet` (legacy PDU for iOS/Android interop), and backoff retry.
+ * - Tolerates container `ScanResult.isConnectable == false` false-negatives on verified UUID matches
+ *   and `requestMtu` callbacks that never arrive.
  */
 @SuppressLint("MissingPermission")
 class BleTransport(
     private val context: Context,
     private val handler: Handler,
     private val engine: () -> MeshEngine,
+    private val diag: (String) -> Unit = {},
 ) : LinkWriter {
     companion object {
         val SERVICE_UUID: UUID = UUID.fromString("F47B5E2D-4A9E-4C5A-9B3F-8E1D2C3A4B5C")
@@ -49,6 +88,11 @@ class BleTransport(
         /** Consecutive write failures after which the link is given up: the stack has stopped taking data. */
         private const val WRITE_FAILURE_LIMIT = 40
         private const val CONNECT_TIMEOUT_MS = BleConnectionScheduler.CONNECT_TIMEOUT_MS
+        /** Fallback delay before calling discoverServices() if requestMtu() callback never fires. */
+        private const val MTU_FALLBACK_DISCOVER_MS = 1_800L
+        /** Fallback delay before starting advertising if onServiceAdded() never fires. */
+        private const val SERVICE_ADD_FALLBACK_MS = 800L
+        private val ADV_RETRY_DELAYS_MS = longArrayOf(5_000L, 15_000L, 30_000L, 60_000L)
     }
 
     private val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
@@ -57,7 +101,8 @@ class BleTransport(
 
     private var server: BluetoothGattServer? = null
     private var characteristic: BluetoothGattCharacteristic? = null
-    private var running = false
+    private var serviceAdded = false
+    @Volatile private var running = false
 
     /** Outgoing queue per link: Android allows one GATT operation in flight at a time. */
     private class LinkQueue(var maxWrite: Int) {
@@ -74,38 +119,139 @@ class BleTransport(
     private val subscribers = HashMap<String, BluetoothDevice>()
     private val queues = HashMap<String, LinkQueue>()
     private val connecting = HashSet<String>()
+    private val discoveryStarted = HashSet<String>()
     private val peripheralMtu = HashMap<String, Int>()
     private val discoveredDevices = LinkedHashMap<String, BluetoothDevice>()
     private val scheduler = BleConnectionScheduler()
 
+    // Advertising state & progressive fallback.
+    private var advertisingActive = false
+    private var advertisingPending = false
+    private var usingAdvertisingSet = false
+    private var advertiseAttempt = 0
+    private var advertiseFailures = 0
+    private var advertiseModeLabel = "idle"
+    private var lastAdvertiseError = ""
+    private var activeAdvertisingSetCallback: Any? = null
+    private val advertiseRetryTick = Runnable {
+        if (running && isEnabled && !advertisingActive && !advertisingPending) {
+            startAdvertising()
+        }
+    }
+
     // Scan duty cycle (aligned with bitchat BLEScanDutyPolicy).
     private var scanning = false
+    private var unfilteredScanActive = false
+    private var currentScanLowLatency = false
     private var scanFailures = 0
     private var scanStartedAt = 0L
     private var lastScanStartAttemptAt = 0L
     private var lastTrafficAt = 0L
+    private var lastScanError = ""
+    @Volatile private var rawScanPackets = 0L
+    @Volatile private var matchedScanPackets = 0L
+    private val loggedMatchedAddrs = HashSet<String>()
     private val scanTick = Runnable { scanCycle() }
     private val drainTick = Runnable { drainCandidates() }
 
     val isEnabled get() = adapter?.isEnabled == true
 
+    private fun logDiag(msg: String) {
+        Log.d(TAG, msg)
+        diag(msg)
+    }
+
+    private fun maskAddr(address: String?): String {
+        if (address.isNullOrEmpty()) return "?"
+        return if (address.length > 5) "..${address.takeLast(5)}" else address
+    }
+
+    fun diagnostics(): BleDiagnostics {
+        val a = adapter
+        return BleDiagnostics(
+            enabled = isEnabled,
+            running = running,
+            multiAdvSupported = runCatching { a?.isMultipleAdvertisementSupported == true }.getOrDefault(false),
+            hasAdvertiser = runCatching { a?.bluetoothLeAdvertiser != null }.getOrDefault(false),
+            hasScanner = runCatching { a?.bluetoothLeScanner != null }.getOrDefault(false),
+            serverOpen = server != null,
+            serviceAdded = serviceAdded,
+            advertisingActive = advertisingActive,
+            advertiseMode = advertiseModeLabel,
+            lastAdvertiseError = lastAdvertiseError,
+            scanning = scanning,
+            unfilteredScan = unfilteredScanActive,
+            scanMode = when {
+                !scanning -> "stopped"
+                currentScanLowLatency -> "LOW_LATENCY"
+                else -> "BALANCED"
+            },
+            lastScanError = lastScanError,
+            rawScanPackets = rawScanPackets,
+            matchedScanPackets = matchedScanPackets,
+            centralLinks = centrals.size,
+            peripheralLinks = subscribers.size,
+            connectingCount = connecting.size,
+        )
+    }
+
     fun start() {
         if (running || !isEnabled) return
         running = true
+        serviceAdded = false
+        advertisingActive = false
+        advertisingPending = false
+        advertiseAttempt = 0
+        advertiseFailures = 0
+        lastAdvertiseError = ""
+        lastScanError = ""
+        loggedMatchedAddrs.clear()
+        val a = adapter
+        logDiag(
+            "start: multiAdv=${runCatching { a?.isMultipleAdvertisementSupported }.getOrNull()} " +
+                "adv=${runCatching { a?.bluetoothLeAdvertiser != null }.getOrDefault(false)} " +
+                "scanner=${runCatching { a?.bluetoothLeScanner != null }.getOrDefault(false)}",
+        )
+        // Fault-isolated startup: even if GATT server or advertising fails inside a container
+        // (e.g. DroiTong on HarmonyOS), BLE scanning still launches so iOS/Android peers are found.
         openServer()
-        startAdvertising()
+        handler.removeCallbacks(advertiseRetryTick)
+        handler.postDelayed(advertiseRetryTick, SERVICE_ADD_FALLBACK_MS)
         scheduleScan(0)
+    }
+
+    /**
+     * Nudges BLE discovery and advertising when the app returns to foreground or screen wakes.
+     * Switches from screen-off filtered mode to screen-on unfiltered software-matched scanning.
+     */
+    fun refreshDiscovery() {
+        if (!running || !isEnabled) return
+        if (server == null) {
+            openServer()
+        }
+        if (!advertisingActive && !advertisingPending) {
+            handler.removeCallbacks(advertiseRetryTick)
+            handler.post(advertiseRetryTick)
+        }
+        val wantUnfiltered = shouldUseUnfilteredScan()
+        val links = centrals.size + subscribers.size
+        val wantLowLatency = wantUnfiltered && links == 0
+        if (!scanning || unfilteredScanActive != wantUnfiltered || currentScanLowLatency != wantLowLatency) {
+            if (scanning) stopScanning()
+            scheduleScan(0)
+        }
     }
 
     fun stop() {
         running = false
         handler.removeCallbacks(scanTick)
         handler.removeCallbacks(drainTick)
+        handler.removeCallbacks(advertiseRetryTick)
         stopScanning()
-        try { adapter?.bluetoothLeAdvertiser?.stopAdvertising(advertiseCallback) } catch (e: Exception) { }
-        centrals.values.forEach { try { it.disconnect(); it.close() } catch (e: Exception) { } }
+        stopAdvertising()
+        centrals.values.forEach { try { it.disconnect(); it.close() } catch (_: Exception) { } }
         centrals.keys.toList().forEach { linkDown(centralLink(it)) }
-        centrals.clear(); centralChars.clear(); connecting.clear()
+        centrals.clear(); centralChars.clear(); connecting.clear(); discoveryStarted.clear()
         subscribers.keys.toList().forEach { linkDown(peripheralLink(it)) }
         subscribers.clear()
         queues.clear()
@@ -113,14 +259,18 @@ class BleTransport(
         scheduler.reset()
         scanStartedAt = 0L
         lastTrafficAt = 0L
-        try { server?.close() } catch (e: Exception) { }
+        serviceAdded = false
+        try { server?.close() } catch (_: Exception) { }
         server = null
+        characteristic = null
+        logDiag("stopped")
     }
 
     override fun close(linkId: String) {
         if (!linkId.startsWith("c:")) return
         val address = linkId.substring(2)
         connecting.remove(address)
+        discoveryStarted.remove(address)
         centralChars.remove(address)
         val gatt = centrals.remove(address)
         if (gatt != null) {
@@ -136,26 +286,52 @@ class BleTransport(
     // ------------------------------------------------------------- peripheral role
 
     private fun openServer() {
-        val s = manager.openGattServer(context, serverCallback) ?: return
-        val ch = BluetoothGattCharacteristic(
-            CHARACTERISTIC_UUID,
-            BluetoothGattCharacteristic.PROPERTY_NOTIFY or BluetoothGattCharacteristic.PROPERTY_WRITE or
-                BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or BluetoothGattCharacteristic.PROPERTY_READ,
-            BluetoothGattCharacteristic.PERMISSION_READ or BluetoothGattCharacteristic.PERMISSION_WRITE,
-        )
-        ch.addDescriptor(BluetoothGattDescriptor(CCCD_UUID, BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE))
-        val service = BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
-        service.addCharacteristic(ch)
-        s.addService(service)
-        server = s
-        characteristic = ch
+        try {
+            val s = manager.openGattServer(context, serverCallback)
+            if (s == null) {
+                logDiag("openGattServer returned null (peripheral mode unavailable in this environment)")
+                return
+            }
+            val ch = BluetoothGattCharacteristic(
+                CHARACTERISTIC_UUID,
+                BluetoothGattCharacteristic.PROPERTY_NOTIFY or BluetoothGattCharacteristic.PROPERTY_WRITE or
+                    BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or BluetoothGattCharacteristic.PROPERTY_READ,
+                BluetoothGattCharacteristic.PERMISSION_READ or BluetoothGattCharacteristic.PERMISSION_WRITE,
+            )
+            ch.addDescriptor(BluetoothGattDescriptor(CCCD_UUID, BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE))
+            val service = BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+            service.addCharacteristic(ch)
+            val queued = s.addService(service)
+            server = s
+            characteristic = ch
+            logDiag("openGattServer ok, addService queued=$queued")
+        } catch (e: Exception) {
+            logDiag("openGattServer failed: ${e.javaClass.simpleName}: ${e.message}")
+            server = null
+            characteristic = null
+        }
     }
 
     private val serverCallback = object : BluetoothGattServerCallback() {
+        override fun onServiceAdded(status: Int, service: BluetoothGattService) {
+            handler.post {
+                val ok = status == BluetoothGatt.GATT_SUCCESS && service.uuid == SERVICE_UUID
+                if (ok) serviceAdded = true
+                logDiag("onServiceAdded status=$status ok=$ok")
+                if (running && ok && !advertisingActive && !advertisingPending) {
+                    handler.removeCallbacks(advertiseRetryTick)
+                    startAdvertising()
+                }
+            }
+        }
+
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_DISCONNECTED) handler.post {
-                peripheralMtu.remove(device.address)
-                if (subscribers.remove(device.address) != null) linkDown(peripheralLink(device.address))
+            handler.post {
+                logDiag("server conn ${maskAddr(device.address)} status=$status state=$newState")
+                if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    peripheralMtu.remove(device.address)
+                    if (subscribers.remove(device.address) != null) linkDown(peripheralLink(device.address))
+                }
             }
         }
 
@@ -172,13 +348,16 @@ class BleTransport(
             device: BluetoothDevice, requestId: Int, descriptor: BluetoothGattDescriptor,
             preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?,
         ) {
-            if (responseNeeded) server?.sendResponse(device, requestId, android.bluetooth.BluetoothGatt.GATT_SUCCESS, 0, null)
+            if (responseNeeded) {
+                runCatching { server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null) }
+            }
             val enable = value != null && value.isNotEmpty() && value[0].toInt() != 0
             handler.post {
                 val link = peripheralLink(device.address)
                 if (enable && !subscribers.containsKey(device.address)) {
                     subscribers[device.address] = device
                     queues[link] = LinkQueue(peripheralMtu[device.address] ?: DEFAULT_WRITE)
+                    logDiag("peripheral link UP ${maskAddr(device.address)} mtu=${queues[link]!!.maxWrite}")
                     engine().onLinkUp(link, queues[link]!!.maxWrite)
                 } else if (!enable && subscribers.remove(device.address) != null) {
                     linkDown(link)
@@ -190,7 +369,9 @@ class BleTransport(
             device: BluetoothDevice, requestId: Int, ch: BluetoothGattCharacteristic,
             preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?,
         ) {
-            if (responseNeeded) server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null)
+            if (responseNeeded) {
+                runCatching { server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null) }
+            }
             if (value == null || value.isEmpty()) return
             handler.post {
                 val link = peripheralLink(device.address)
@@ -198,6 +379,7 @@ class BleTransport(
                     // A central may write before subscribing; treat it as a link anyway.
                     queues[link] = LinkQueue(peripheralMtu[device.address] ?: DEFAULT_WRITE)
                     subscribers[device.address] = device
+                    logDiag("peripheral link UP (write-first) ${maskAddr(device.address)}")
                     engine().onLinkUp(link, queues[link]!!.maxWrite)
                 }
                 lastTrafficAt = System.currentTimeMillis()
@@ -207,11 +389,11 @@ class BleTransport(
 
         /** A central finishing a prepared (long) write expects an answer, or it stalls the link. */
         override fun onExecuteWrite(device: BluetoothDevice, requestId: Int, execute: Boolean) {
-            server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+            runCatching { server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null) }
         }
 
         override fun onCharacteristicReadRequest(device: BluetoothDevice, requestId: Int, offset: Int, ch: BluetoothGattCharacteristic) {
-            server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, ByteArray(0))
+            runCatching { server?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, ByteArray(0)) }
         }
 
         override fun onNotificationSent(device: BluetoothDevice, status: Int) {
@@ -220,24 +402,158 @@ class BleTransport(
     }
 
     private fun startAdvertising() {
-        val advertiser = adapter?.bluetoothLeAdvertiser ?: return
-        val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
-            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
-            .setConnectable(true)
-            .build()
+        if (!running || !isEnabled) return
+        val advertiser = try {
+            adapter?.bluetoothLeAdvertiser
+        } catch (e: Exception) {
+            lastAdvertiseError = "${e.javaClass.simpleName}: ${e.message}"
+            logDiag("bluetoothLeAdvertiser failed: $lastAdvertiseError")
+            null
+        }
+        if (advertiser == null) {
+            advertisingActive = false
+            advertisingPending = false
+            advertiseModeLabel = "unavailable"
+            if (lastAdvertiseError.isEmpty()) lastAdvertiseError = "bluetoothLeAdvertiser == null"
+            logDiag("advertise unavailable: $lastAdvertiseError")
+            scheduleAdvertiseRetry()
+            return
+        }
+
         val data = AdvertiseData.Builder()
             .addServiceUuid(ParcelUuid(SERVICE_UUID))
             .setIncludeDeviceName(false)
             .build()
-        advertiser.startAdvertising(settings, data, advertiseCallback)
+
+        // Tier 2 fallback on API 26+: AdvertisingSet in legacy BLE 4.2 mode (100% iOS/Android compatible)
+        if (Build.VERSION.SDK_INT >= 26 && advertiseAttempt >= 2) {
+            startAdvertisingSetApi26(advertiser, data)
+            return
+        }
+
+        val lowLatency = advertiseAttempt == 0
+        val settings = AdvertiseSettings.Builder()
+            .setAdvertiseMode(if (lowLatency) AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY else AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+            .setTxPowerLevel(if (lowLatency) AdvertiseSettings.ADVERTISE_TX_POWER_HIGH else AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
+            .setConnectable(true)
+            .setTimeout(0)
+            .build()
+
+        advertiseModeLabel = if (lowLatency) "legacy-LOW_LATENCY" else "legacy-BALANCED"
+        advertisingPending = true
+        usingAdvertisingSet = false
+        try {
+            advertiser.startAdvertising(settings, data, advertiseCallback)
+        } catch (e: Exception) {
+            advertisingPending = false
+            advertisingActive = false
+            lastAdvertiseError = "${e.javaClass.simpleName}: ${e.message}"
+            logDiag("startAdvertising($advertiseModeLabel) threw: $lastAdvertiseError")
+            advanceAdvertiseFallback()
+        }
+    }
+
+    @RequiresApi(26)
+    private fun startAdvertisingSetApi26(advertiser: android.bluetooth.le.BluetoothLeAdvertiser, data: AdvertiseData) {
+        val params = AdvertisingSetParameters.Builder()
+            .setLegacyMode(true)
+            .setConnectable(true)
+            .setScannable(true)
+            .setInterval(AdvertisingSetParameters.INTERVAL_MEDIUM)
+            .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MEDIUM)
+            .build()
+        val cb = object : AdvertisingSetCallback() {
+            override fun onAdvertisingSetStarted(advertisingSet: AdvertisingSet?, txPower: Int, status: Int) {
+                handler.post {
+                    advertisingPending = false
+                    if (status == ADVERTISE_SUCCESS) {
+                        advertisingActive = true
+                        usingAdvertisingSet = true
+                        advertiseFailures = 0
+                        lastAdvertiseError = ""
+                        logDiag("advertiseSet started ok txPower=$txPower")
+                    } else {
+                        advertisingActive = false
+                        usingAdvertisingSet = false
+                        lastAdvertiseError = "setStatus=$status"
+                        logDiag("advertiseSet failed status=$status")
+                        advanceAdvertiseFallback()
+                    }
+                }
+            }
+        }
+        activeAdvertisingSetCallback = cb
+        advertiseModeLabel = "advSet-legacy"
+        advertisingPending = true
+        try {
+            advertiser.startAdvertisingSet(params, data, null, null, null, cb)
+        } catch (e: Exception) {
+            advertisingPending = false
+            advertisingActive = false
+            lastAdvertiseError = "${e.javaClass.simpleName}: ${e.message}"
+            logDiag("startAdvertisingSet threw: $lastAdvertiseError")
+            advanceAdvertiseFallback()
+        }
+    }
+
+    private fun stopAdvertising() {
+        advertisingActive = false
+        advertisingPending = false
+        advertiseModeLabel = "stopped"
+        try {
+            val adv = adapter?.bluetoothLeAdvertiser
+            if (usingAdvertisingSet && Build.VERSION.SDK_INT >= 26) {
+                (activeAdvertisingSetCallback as? AdvertisingSetCallback)?.let { adv?.stopAdvertisingSet(it) }
+            }
+            adv?.stopAdvertising(advertiseCallback)
+        } catch (_: Exception) { }
+        usingAdvertisingSet = false
+        activeAdvertisingSetCallback = null
+    }
+
+    private fun advanceAdvertiseFallback() {
+        advertiseAttempt = (advertiseAttempt + 1) % if (Build.VERSION.SDK_INT >= 26) 3 else 2
+        advertiseFailures++
+        scheduleAdvertiseRetry()
+    }
+
+    private fun scheduleAdvertiseRetry() {
+        if (!running) return
+        val delay = ADV_RETRY_DELAYS_MS[minOf(advertiseFailures, ADV_RETRY_DELAYS_MS.lastIndex)]
+        handler.removeCallbacks(advertiseRetryTick)
+        handler.postDelayed(advertiseRetryTick, delay)
     }
 
     private val advertiseCallback = object : AdvertiseCallback() {
-        override fun onStartFailure(errorCode: Int) { Log.w(TAG, "advertise failed $errorCode") }
+        override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
+            handler.post {
+                advertisingPending = false
+                advertisingActive = true
+                advertiseFailures = 0
+                lastAdvertiseError = ""
+                logDiag("advertise started ok ($advertiseModeLabel mode=${settingsInEffect.mode} tx=${settingsInEffect.txPowerLevel})")
+            }
+        }
+
+        override fun onStartFailure(errorCode: Int) {
+            handler.post {
+                advertisingPending = false
+                advertisingActive = false
+                lastAdvertiseError = "code=$errorCode"
+                Log.w(TAG, "advertise failed $errorCode ($advertiseModeLabel)")
+                diag("advertise failed code=$errorCode ($advertiseModeLabel)")
+                if (errorCode == ADVERTISE_FAILED_ALREADY_STARTED) {
+                    advertisingActive = true
+                    return@post
+                }
+                advanceAdvertiseFallback()
+            }
+        }
     }
 
     // ------------------------------------------------------------- central role
+
+    private fun shouldUseUnfilteredScan(): Boolean = powerManager?.isInteractive != false
 
     private fun scheduleScan(delayMs: Long) {
         handler.removeCallbacks(scanTick)
@@ -271,10 +587,14 @@ class BleTransport(
             return
         }
 
+        val wantUnfiltered = shouldUseUnfilteredScan()
+        val wantLowLatency = wantUnfiltered && links == 0 && !lowPower
+
         when (val plan = ScanDutyCycle.plan(links, hasRecentTraffic, lowPower)) {
             is ScanDutyCycle.ScanPlan.Continuous -> {
                 if (scanning) {
-                    if (now - scanStartedAt >= ScanDutyCycle.CONTINUOUS_REFRESH_MS) {
+                    val modeChanged = unfilteredScanActive != wantUnfiltered || currentScanLowLatency != wantLowLatency
+                    if (modeChanged || now - scanStartedAt >= ScanDutyCycle.CONTINUOUS_REFRESH_MS) {
                         stopScanning()
                         startScanWithRateLimit(now, ScanDutyCycle.CONTINUOUS_RECHECK_MS)
                     } else {
@@ -306,17 +626,73 @@ class BleTransport(
     }
 
     private fun startScanning(): Boolean {
-        val scanner = adapter?.bluetoothLeScanner ?: return false
-        val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build()
-        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_BALANCED).build()
+        val scanner = try {
+            adapter?.bluetoothLeScanner
+        } catch (e: Exception) {
+            lastScanError = "${e.javaClass.simpleName}: ${e.message}"
+            logDiag("bluetoothLeScanner failed: $lastScanError")
+            null
+        }
+        if (scanner == null) {
+            if (lastScanError.isEmpty()) lastScanError = "bluetoothLeScanner == null"
+            logDiag("scan unavailable: $lastScanError")
+            return false
+        }
+
+        val links = centrals.size + subscribers.size
+        val lowPower = powerManager?.isPowerSaveMode == true
+        val wantUnfiltered = shouldUseUnfilteredScan()
+        val lowLatency = wantUnfiltered && links == 0 && !lowPower
+
+        val settingsBuilder = ScanSettings.Builder()
+            .setScanMode(if (lowLatency) ScanSettings.SCAN_MODE_LOW_LATENCY else ScanSettings.SCAN_MODE_BALANCED)
+        if (Build.VERSION.SDK_INT >= 23) {
+            settingsBuilder
+                .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+                .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
+                .setNumOfMatches(ScanSettings.MATCH_NUM_MAX_ADVERTISEMENT)
+        }
+        val settings = settingsBuilder.build()
+        val hwFilter = listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build())
         lastScanStartAttemptAt = System.currentTimeMillis()
+
+        if (wantUnfiltered) {
+            val startedUnfiltered = try {
+                scanner.startScan(null, settings, scanCallback)
+                true
+            } catch (_: Exception) {
+                try {
+                    scanner.startScan(emptyList(), settings, scanCallback)
+                    true
+                } catch (e: Exception) {
+                    logDiag("unfiltered scan failed, falling back to hw filter: ${e.javaClass.simpleName}: ${e.message}")
+                    false
+                }
+            }
+            if (startedUnfiltered) {
+                scanning = true
+                unfilteredScanActive = true
+                currentScanLowLatency = lowLatency
+                scanStartedAt = lastScanStartAttemptAt
+                lastScanError = ""
+                logDiag("scan started unfiltered=${true} mode=${if (lowLatency) "LOW_LATENCY" else "BALANCED"}")
+                return true
+            }
+        }
+
         return try {
-            scanner.startScan(listOf(filter), settings, scanCallback)
+            scanner.startScan(hwFilter, settings, scanCallback)
             scanning = true
+            unfilteredScanActive = false
+            currentScanLowLatency = lowLatency
             scanStartedAt = lastScanStartAttemptAt
+            lastScanError = ""
+            logDiag("scan started unfiltered=false (hw filter) mode=${if (lowLatency) "LOW_LATENCY" else "BALANCED"}")
             true
         } catch (e: Exception) {
+            lastScanError = "${e.javaClass.simpleName}: ${e.message}"
             Log.w(TAG, "scan start failed: $e")
+            diag("scan start failed: $lastScanError")
             false
         }
     }
@@ -324,25 +700,43 @@ class BleTransport(
     private fun stopScanning() {
         if (!scanning) return
         scanning = false
-        try { adapter?.bluetoothLeScanner?.stopScan(scanCallback) } catch (e: Exception) { }
+        try { adapter?.bluetoothLeScanner?.stopScan(scanCallback) } catch (_: Exception) { }
+    }
+
+    private fun handleScanResult(result: ScanResult) {
+        rawScanPackets++
+        val record = result.scanRecord
+        val uuids = record?.serviceUuids?.map { it.uuid }
+        val raw = record?.bytes
+        if (unfilteredScanActive && !BleScanMatcher.matches(uuids, raw, SERVICE_UUID)) {
+            return
+        }
+        matchedScanPackets++
+        val rawConnectable = Build.VERSION.SDK_INT < 26 || result.isConnectable
+        val addr = result.device.address
+        if (loggedMatchedAddrs.add(addr)) {
+            if (loggedMatchedAddrs.size > 64) loggedMatchedAddrs.clear()
+            logDiag("matched peer ${maskAddr(addr)} rssi=${result.rssi} rawConnectable=$rawConnectable")
+        }
+        // Verified SERVICE_UUID adverts are always connectable OpenChat/bitchat nodes; do not let
+        // virtualized container bridges that leave `isConnectable=false` drop valid peers.
+        maybeConnect(result.device, result.rssi, isConnectable = true)
     }
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            val connectable = Build.VERSION.SDK_INT < 26 || result.isConnectable
-            handler.post { scanFailures = 0; maybeConnect(result.device, result.rssi, connectable) }
+            handler.post { scanFailures = 0; handleScanResult(result) }
         }
         override fun onBatchScanResults(results: MutableList<ScanResult>) {
             handler.post {
                 scanFailures = 0
-                results.forEach {
-                    val connectable = Build.VERSION.SDK_INT < 26 || it.isConnectable
-                    maybeConnect(it.device, it.rssi, connectable)
-                }
+                results.forEach { handleScanResult(it) }
             }
         }
         override fun onScanFailed(errorCode: Int) {
             Log.w(TAG, "scan failed $errorCode")
+            diag("scan failed code=$errorCode")
+            lastScanError = "code=$errorCode"
             if (errorCode == SCAN_FAILED_ALREADY_STARTED) return // the stack is scanning for us after all
             // The start did not take (registration failed, too many starts, hardware busy): try again later.
             handler.post { scanning = false; if (running) scheduleScan(ScanDutyCycle.retryMs(++scanFailures)) }
@@ -416,8 +810,15 @@ class BleTransport(
         if (centrals.size + connecting.size >= MAX_CENTRAL_LINKS) return
         scheduler.recordConnectionAttempt(address, now)
         connecting.add(address)
-        val gatt = if (Build.VERSION.SDK_INT >= 23) device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
-        else device.connectGatt(context, false, gattCallback)
+        discoveryStarted.remove(address)
+        logDiag("connectGatt -> ${maskAddr(address)}")
+        val gatt = try {
+            if (Build.VERSION.SDK_INT >= 23) device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            else device.connectGatt(context, false, gattCallback)
+        } catch (e: Exception) {
+            logDiag("connectGatt threw ${maskAddr(address)}: ${e.javaClass.simpleName}: ${e.message}")
+            null
+        }
         if (gatt == null) {
             connecting.remove(address)
             scheduler.recordConnectionFailure(address)
@@ -428,26 +829,53 @@ class BleTransport(
             // Still not ready (MTU, discovery or the CCCD write never answered): forget every trace of
             // the attempt, record timeout backoff, and try the next candidate.
             if (connecting.remove(address)) {
+                discoveryStarted.remove(address)
+                logDiag("connect timeout ${maskAddr(address)}")
                 scheduler.recordConnectionTimeout(address, System.currentTimeMillis())
                 centrals.remove(address); centralChars.remove(address); queues.remove(centralLink(address))
-                try { gatt.disconnect(); gatt.close() } catch (e: Exception) { }
+                try { gatt.disconnect(); gatt.close() } catch (_: Exception) { }
                 drainCandidates()
             }
         }, CONNECT_TIMEOUT_MS)
+    }
+
+    private fun beginServiceDiscovery(gatt: BluetoothGatt) {
+        val address = gatt.device.address
+        if (!discoveryStarted.add(address)) return
+        if (!gatt.discoverServices()) {
+            logDiag("discoverServices returned false ${maskAddr(address)}")
+        }
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             val address = gatt.device.address
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                handler.post { centrals[address] = gatt }
-                if (!gatt.requestMtu(517)) gatt.discoverServices()
+                handler.post {
+                    logDiag("central connected ${maskAddr(address)}")
+                    centrals[address] = gatt
+                    val mtuRequested = runCatching { gatt.requestMtu(517) }.getOrDefault(false)
+                    if (!mtuRequested) {
+                        beginServiceDiscovery(gatt)
+                    } else {
+                        // Guard against Huawei / container stacks that return true from requestMtu()
+                        // but never deliver onMtuChanged().
+                        handler.postDelayed({
+                            if (connecting.contains(address) && !discoveryStarted.contains(address) && centrals[address] === gatt) {
+                                logDiag("mtu callback timeout ${maskAddr(address)}, falling back to discoverServices")
+                                beginServiceDiscovery(gatt)
+                            }
+                        }, MTU_FALLBACK_DISCOVER_MS)
+                    }
+                }
             } else {
                 handler.post {
                     val now = System.currentTimeMillis()
                     val wasConnecting = connecting.remove(address)
+                    discoveryStarted.remove(address)
                     centralChars.remove(address)
                     val wasConnected = centrals.remove(address) != null
+                    logDiag("central disconnected ${maskAddr(address)} status=$status state=$newState wasConn=$wasConnected")
                     if (wasConnected) {
                         if (wasConnecting) scheduler.recordConnectionFailure(address)
                         else scheduler.recordDisconnect(address, now)
@@ -461,32 +889,56 @@ class BleTransport(
                         scheduleScan(100L)
                     }
                 }
-                try { gatt.close() } catch (e: Exception) { }
+                try { gatt.close() } catch (_: Exception) { }
             }
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-            handler.post { queues.getOrPut(centralLink(gatt.device.address)) { LinkQueue(DEFAULT_WRITE) }.maxWrite = mtu - 3 }
-            gatt.discoverServices()
+            handler.post {
+                val effective = if (status == BluetoothGatt.GATT_SUCCESS && mtu > 23) mtu - 3 else DEFAULT_WRITE
+                queues.getOrPut(centralLink(gatt.device.address)) { LinkQueue(DEFAULT_WRITE) }.maxWrite = effective
+                logDiag("central mtu ${maskAddr(gatt.device.address)} mtu=$mtu status=$status")
+                beginServiceDiscovery(gatt)
+            }
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            val ch = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHARACTERISTIC_UUID)
-            if (ch == null) { gatt.disconnect(); return }
-            gatt.setCharacteristicNotification(ch, true)
-            val cccd = ch.getDescriptor(CCCD_UUID)
-            if (cccd != null) {
-                if (Build.VERSION.SDK_INT >= 33) gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                else @Suppress("DEPRECATION") run { cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE; gatt.writeDescriptor(cccd) }
-            } else {
-                handler.post { centralReady(gatt, ch) }
+            handler.post {
+                val address = gatt.device.address
+                val ch = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHARACTERISTIC_UUID)
+                if (status != BluetoothGatt.GATT_SUCCESS || ch == null) {
+                    logDiag("servicesDiscovered ${maskAddr(address)} status=$status found=${ch != null} total=${gatt.services.size}")
+                    try { gatt.disconnect() } catch (_: Exception) { }
+                    return@post
+                }
+                centralChars[address] = ch
+                gatt.setCharacteristicNotification(ch, true)
+                val cccd = ch.getDescriptor(CCCD_UUID)
+                if (cccd != null) {
+                    val wrote = if (Build.VERSION.SDK_INT >= 33) {
+                        gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == android.bluetooth.BluetoothStatusCodes.SUCCESS
+                    } else @Suppress("DEPRECATION") run {
+                        cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                        gatt.writeDescriptor(cccd)
+                    }
+                    if (!wrote) {
+                        logDiag("writeDescriptor returned false ${maskAddr(address)}, bringing link up anyway")
+                        centralReady(gatt, ch)
+                    }
+                } else {
+                    centralReady(gatt, ch)
+                }
             }
-            handler.post { centralChars[gatt.device.address] = ch }
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             val ch = descriptor.characteristic
-            handler.post { centralReady(gatt, ch) }
+            handler.post {
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    logDiag("onDescriptorWrite ${maskAddr(gatt.device.address)} status=$status")
+                }
+                centralReady(gatt, ch)
+            }
         }
 
         @Deprecated("API < 33")
@@ -509,10 +961,12 @@ class BleTransport(
     private fun centralReady(gatt: BluetoothGatt, ch: BluetoothGattCharacteristic) {
         val address = gatt.device.address
         if (!connecting.remove(address)) return
+        discoveryStarted.remove(address)
         scheduler.recordConnectionSuccess(address)
         centralChars[address] = ch
         val link = centralLink(address)
         val q = queues.getOrPut(link) { LinkQueue(DEFAULT_WRITE) }
+        logDiag("central link UP ${maskAddr(address)} mtu=${q.maxWrite}")
         engine().onLinkUp(link, q.maxWrite)
         drainCandidates()
     }
@@ -553,12 +1007,19 @@ class BleTransport(
         val ok = if (linkId.startsWith("c:")) {
             val gatt = centrals[address]; val ch = centralChars[address]
             if (gatt == null || ch == null) false
-            else if (Build.VERSION.SDK_INT >= 33) {
-                gatt.writeCharacteristic(ch, chunk, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) == android.bluetooth.BluetoothStatusCodes.SUCCESS
-            } else @Suppress("DEPRECATION") run {
-                ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                ch.value = chunk
-                gatt.writeCharacteristic(ch)
+            else {
+                val writeType = if (ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0) {
+                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                } else {
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                }
+                if (Build.VERSION.SDK_INT >= 33) {
+                    gatt.writeCharacteristic(ch, chunk, writeType) == android.bluetooth.BluetoothStatusCodes.SUCCESS
+                } else @Suppress("DEPRECATION") run {
+                    ch.writeType = writeType
+                    ch.value = chunk
+                    gatt.writeCharacteristic(ch)
+                }
             }
         } else {
             val device = subscribers[address]; val ch = characteristic; val s = server
@@ -582,10 +1043,11 @@ class BleTransport(
                 // The stack refuses everything: the connection is gone in all but name. Drop the link
                 // rather than retry every 50 ms until the phone dies.
                 Log.w(TAG, "link $linkId stopped taking writes, dropping it")
+                diag("link $linkId write failures hit cap, dropping")
                 q.chunks.clear(); q.queuedBytes = 0
                 if (linkId.startsWith("c:")) {
                     centralChars.remove(address)
-                    centrals.remove(address)?.let { g -> try { g.disconnect(); g.close() } catch (e: Exception) { } }
+                    centrals.remove(address)?.let { g -> try { g.disconnect(); g.close() } catch (_: Exception) { } }
                 } else subscribers.remove(address)
                 linkDown(linkId)
                 return

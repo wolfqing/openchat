@@ -1,5 +1,56 @@
 # Changelog
 
+## Android v0.7.19 (preview) — 2026-12-08
+
+Hardened BLE mesh discovery and advertising for HarmonyOS / DroiTong Android
+containers as well as cross-platform Android & iOS interoperability, added a
+zero-config local Wi-Fi / hotspot LAN mesh transport (`LanTransport`) sharing
+the same `MeshEngine` protocol stream via a multi-transport `CompositeLinkWriter`,
+and expanded `DiagLog` with full privacy-safe BLE & LAN telemetry. No
+wire-format change. 255 unit tests. 9.8 MB (9,754,696 bytes, R8-shrunk
+release-signed preview).
+APK SHA-256 `0c30e1fad380c535b16323787a962be1507441fbf4c9e5327257f38e038936af`.
+
+### Added
+
+- **Software BLE 128-bit UUID matcher (`BleScanMatcher`, `BleScanMatcherTest`).**
+  - Matches `SERVICE_UUID` across parsed `serviceUuids` and raw BLE AD TLV
+    structures (`0x06`, `0x07`, `0x15`, `0x21`) with both standard little-endian
+    and big-endian tolerance, bypassing Huawei / HarmonyOS / container hardware
+    128-bit `ScanFilter` silent-drop bugs while scanning unfiltered in foreground.
+- **Zero-config local Wi-Fi / hotspot LAN mesh transport (`LanTransport`, `CompositeLinkWriter`, `LanTransportTest`, `CompositeLinkWriterTest`).**
+  - Discovers peers on the same Wi-Fi network or personal hotspot (no internet
+    required) via an anonymous 16-byte UDP multicast/broadcast beacon carrying
+    zero PII, establishes direct high-MTU (`4096B`) TCP links carrying the exact
+    same `docs/protocol-spec.md` §2 signed & Noise-encrypted packets into
+    `MeshEngine`, and relays seamlessly to BLE-connected iOS & Android peers.
+  - Strictly scoped to private RFC1918 / link-local IPv4 LAN interfaces
+    (excludes VPN and cellular interfaces) and rotates its ephemeral session
+    nonce on panic wipe.
+- **BLE & LAN transport diagnostics (`DiagLog`, `MeshService`).**
+  - Reports device build/ABIs, Bluetooth & location permission grants, system
+    location switch state, BLE GATT server/advertiser/scanner state, raw vs.
+    matched scan packet counts, and LAN interface/beacon/link counts in the
+    privacy-safe diagnostic log export.
+
+### Changed
+
+- **BLE discovery, advertising & connection hardening (`BleTransport`, `MeshService`, `MainActivity`, `MeshEngine`).**
+  - Isolated GATT server setup, BLE advertising, and BLE scanning during startup
+    so peripheral/advertiser failures inside compatibility containers never
+    deadlock scanning for iOS and Android peers.
+  - Switched foreground/screen-on scanning to unfiltered software-matched mode
+    (`SCAN_MODE_LOW_LATENCY` + `MATCH_MODE_AGGRESSIVE` while isolated),
+    automatically switching back to hardware-filtered scanning when the screen
+    turns off and refreshing discovery on app resume or screen wake.
+  - Sequenced advertising after `onServiceAdded` (with an 800 ms fallback) and
+    added progressive fallback across `LOW_LATENCY` → `BALANCED` → API 26
+    `AdvertisingSet(legacyMode = true)` with exponential backoff retry.
+  - Tolerated virtual container `ScanResult.isConnectable == false` false
+    negatives on verified UUID matches, added a 1.8 s `discoverServices()`
+    fallback when `requestMtu(517)` callbacks never arrive, and preferred the
+    highest-MTU direct link when a peer is reachable over both BLE and LAN.
+
 ## Android v0.7.18 (preview) — 2026-11-26
 
 Aligned connectivity defaults and transport policies with upstream bitchat (lazy

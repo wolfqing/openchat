@@ -21,8 +21,8 @@ android {
         applicationId = "org.openchat.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 29
-        versionName = "0.7.18"
+        versionCode = 30
+        versionName = "0.7.19"
     }
 
     signingConfigs {

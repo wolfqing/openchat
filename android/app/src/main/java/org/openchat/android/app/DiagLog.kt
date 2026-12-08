@@ -1,16 +1,21 @@
 package org.openchat.android.app
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.location.LocationManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Process
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
+import androidx.core.location.LocationManagerCompat
 import org.openchat.android.R
 import org.openchat.android.nostr.NetRoute
 import org.torproject.jni.TorService
@@ -56,7 +61,8 @@ object DiagLog {
         sb.appendLine("=== OpenChat Diagnostic Log ===")
         sb.appendLine("Time: $nowIso")
         sb.appendLine("App: ${context.packageName} $verName ($verCode)")
-        sb.appendLine("Device: ${Build.BRAND} ${Build.MODEL} / Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+        sb.appendLine("Device: ${Build.MANUFACTURER} / ${Build.BRAND} ${Build.MODEL} / Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+        sb.appendLine("Build: ${Build.DISPLAY} | ABIs=${Build.SUPPORTED_ABIS.joinToString(",")}")
         sb.appendLine()
 
         val geo = ChatRepository.geo.value
@@ -68,6 +74,31 @@ object DiagLog {
         sb.appendLine("ManualProxy: ${geo.torProxy.ifEmpty { "(none)" }}")
         sb.appendLine("Nostr: relaysConnected=${geo.relaysConnected} joined=${geo.joined.size} connectedChannels=${geo.connectedChannels.size}")
         sb.appendLine("Mesh: btOn=${mesh.bluetoothOn} running=${mesh.running} links=${mesh.links}")
+        sb.appendLine()
+
+        sb.appendLine("--- BLE & LAN Mesh Diagnostics ---")
+        fun perm(name: String) = ContextCompat.checkSelfPermission(context, name) == PackageManager.PERMISSION_GRANTED
+        val locMgr = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        val locEnabled = locMgr?.let { runCatching { LocationManagerCompat.isLocationEnabled(it) }.getOrNull() }
+        if (Build.VERSION.SDK_INT >= 31) {
+            sb.appendLine(
+                "Permissions: BT_SCAN=${perm(Manifest.permission.BLUETOOTH_SCAN)} " +
+                    "BT_CONNECT=${perm(Manifest.permission.BLUETOOTH_CONNECT)} " +
+                    "BT_ADVERTISE=${perm(Manifest.permission.BLUETOOTH_ADVERTISE)} " +
+                    "FINE_LOC=${perm(Manifest.permission.ACCESS_FINE_LOCATION)} " +
+                    "COARSE_LOC=${perm(Manifest.permission.ACCESS_COARSE_LOCATION)} " +
+                    "systemLocationOn=$locEnabled",
+            )
+        } else {
+            sb.appendLine(
+                "Permissions: FINE_LOC=${perm(Manifest.permission.ACCESS_FINE_LOCATION)} " +
+                    "COARSE_LOC=${perm(Manifest.permission.ACCESS_COARSE_LOCATION)} " +
+                    "systemLocationOn=$locEnabled",
+            )
+        }
+        val transportDiag = ChatRepository.controller?.transportDiagnostics().orEmpty()
+        if (transportDiag.isNotEmpty()) sb.appendLine(transportDiag)
+        else sb.appendLine("Transport: (service not active)")
         sb.appendLine()
 
         sb.appendLine("--- Network & System Proxy ---")

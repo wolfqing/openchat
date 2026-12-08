@@ -1584,7 +1584,8 @@ class MeshEngine(
     private fun sendDirected(peerHex: String, p: Packet) {
         val direct = peers[peerHex]?.directLinks?.filter { links.containsKey(it) }.orEmpty()
         dedup.markIfNew(Deduplicator.key(p))
-        if (direct.isNotEmpty()) sendOn(direct.take(1), p) else broadcast(p, exclude = null)
+        val bestDirect = direct.maxByOrNull { links[it]?.maxWrite ?: 0 }
+        if (bestDirect != null) sendOn(listOf(bestDirect), p) else broadcast(p, exclude = null)
     }
 
     /** Our own packets go to every neighbour; only relayed copies take the §7 fanout subset. */

@@ -181,6 +181,10 @@ interface ChatController {
     fun setTorProxy(spec: String) {}
     /** Explicitly wakes lazy internet activation (e.g. for an on-demand update check). */
     fun requestInternetActivation() {}
+    /** Nudges BLE scanning/advertising and LAN discovery when the app returns to foreground. */
+    fun refreshMeshDiscovery() {}
+    /** Privacy-safe snapshot of BLE & LAN transport state for [DiagLog]. */
+    fun transportDiagnostics(): String = ""
     fun refreshLocation()
     fun panic()
 }

@@ -41,7 +41,9 @@ import org.openchat.android.core.sha256
 import org.openchat.android.core.toHex
 import org.openchat.android.mesh.BleTransport
 import org.openchat.android.mesh.Cancellable
+import org.openchat.android.mesh.CompositeLinkWriter
 import org.openchat.android.mesh.Identity
+import org.openchat.android.mesh.LanTransport
 import org.openchat.android.mesh.MeshEngine
 import org.openchat.android.mesh.MeshListener
 import org.openchat.android.mesh.MeshPeer
@@ -99,6 +101,7 @@ class MeshService : Service(), ChatController {
     private val saveState = Runnable { saveSchedule.saved(); stateStore.save(engine.exportState()) }
     private lateinit var engine: MeshEngine
     private lateinit var ble: BleTransport
+    private lateinit var lan: LanTransport
     private lateinit var geo: GeoChannels
     private var directoryUpdater: RelayDirectoryUpdater? = null
     private var bleStarted = false
@@ -110,7 +113,10 @@ class MeshService : Service(), ChatController {
     private var lastInternetActive: Boolean? = null
 
     private val reachabilityCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = updateReachability()
+        override fun onAvailable(network: Network) {
+            updateReachability()
+            if (!disabled) handler.post { lan.refreshDiscovery() }
+        }
         override fun onLost(network: Network) = updateReachability()
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = updateReachability()
     }
@@ -152,11 +158,16 @@ class MeshService : Service(), ChatController {
         ChatRepository.updateMesh { it.copy(storageLocked = false) }
         // Media is kept in the clear in the cache for the timeline, which does not survive a restart; neither should it.
         Media.dir(this).deleteRecursively()
-        engine = MeshEngine(identity, scheduler, object : org.openchat.android.mesh.LinkWriter {
-            override fun write(linkId: String, bytes: ByteArray) = ble.write(linkId, bytes)
-            override fun pending(linkId: String) = ble.pending(linkId)
-            override fun close(linkId: String) = ble.close(linkId)
-        }, listener)
+        ble = BleTransport(this, handler, { engine }, diag = { DiagLog.record("BLE", it) })
+        lan = LanTransport(this, handler, { engine }, diag = { DiagLog.record("LAN", it) })
+        val linkWriter = CompositeLinkWriter(
+            listOf(
+                "c:" to ble,
+                "p:" to ble,
+                LanTransport.LINK_PREFIX to lan,
+            ),
+        )
+        engine = MeshEngine(identity, scheduler, linkWriter, listener)
         stateStore.load()?.let { s -> engine.importState(s); s.known.forEach { (hex, k) -> noiseKeys[hex] = k.noiseKey } }
         publishBoard()
         // Route relay traffic fail-closed (§19); actual Tor bootstrap waits for the lazy internet gate.
@@ -187,7 +198,6 @@ class MeshService : Service(), ChatController {
                 reevaluateInternetActivation()
             }
         }
-        ble = BleTransport(this, handler) { engine }
         val bundledRelaysCsv = assets.open("relays.csv").bufferedReader().use { it.readText() }
         val (directory, baselineRelays) = RelayDirectoryUpdater.loadInitial(this, bundledRelaysCsv)
         bridge = Bridge(this, directory, { engine }, { geo }, { task -> handler.post(task) }) { s -> ChatRepository.setBridge(s) }
@@ -215,12 +225,22 @@ class MeshService : Service(), ChatController {
         handler.post { groups.load() }
         ChatRepository.controller = this
         registerReceiver(btReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED))
+        androidx.core.content.ContextCompat.registerReceiver(
+            this,
+            screenReceiver,
+            IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
+            },
+            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
         networkReachable = currentNetworkReachable()
         registerReachabilityWatcher()
         handler.post {
             reevaluateInternetActivation()
             engine.start()
             startBleIfPossible()
+            lan.start()
             publishStatus()
             periodic()
         }
@@ -246,10 +266,12 @@ class MeshService : Service(), ChatController {
         ChatRepository.controller = null
         Social.onChanged = null
         unregisterReachabilityWatcher()
-        try { unregisterReceiver(btReceiver) } catch (e: Exception) { }
+        try { unregisterReceiver(btReceiver) } catch (_: Exception) { }
+        try { unregisterReceiver(screenReceiver) } catch (_: Exception) { }
         handler.post {
             engine.stop()
             ble.stop()
+            lan.stop()
             thread.quitSafely()
         }
         directoryUpdater?.stop()
@@ -309,6 +331,57 @@ class MeshService : Service(), ChatController {
                 publishStatus()
             }
         }
+    }
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (disabled) return
+            handler.post {
+                ble.refreshDiscovery()
+                if (intent.action == Intent.ACTION_SCREEN_ON) lan.refreshDiscovery()
+            }
+        }
+    }
+
+    override fun refreshMeshDiscovery() {
+        if (disabled) return
+        handler.post {
+            startBleIfPossible()
+            ble.refreshDiscovery()
+            lan.refreshDiscovery()
+            publishStatus()
+        }
+    }
+
+    override fun transportDiagnostics(): String {
+        if (disabled) return "MeshService disabled"
+        val b = runCatching { ble.diagnostics() }.getOrNull()
+        val l = runCatching { lan.diagnostics() }.getOrNull()
+        return buildString {
+            if (b != null) {
+                appendLine(
+                    "BLE: enabled=${b.enabled} running=${b.running} multiAdv=${b.multiAdvSupported} " +
+                        "hasAdv=${b.hasAdvertiser} hasScan=${b.hasScanner}",
+                )
+                appendLine(
+                    "BLE-Peripheral: serverOpen=${b.serverOpen} serviceAdded=${b.serviceAdded} " +
+                        "advActive=${b.advertisingActive} mode=${b.advertiseMode} err=${b.lastAdvertiseError.ifEmpty { "(none)" }}",
+                )
+                appendLine(
+                    "BLE-Central: scanning=${b.scanning} unfiltered=${b.unfilteredScan} mode=${b.scanMode} " +
+                        "rawPkts=${b.rawScanPackets} matchedPkts=${b.matchedScanPackets} " +
+                        "err=${b.lastScanError.ifEmpty { "(none)" }}",
+                )
+                appendLine("BLE-Links: central=${b.centralLinks} peripheral=${b.peripheralLinks} connecting=${b.connectingCount}")
+            }
+            if (l != null) {
+                append(
+                    "LAN: running=${l.running} port=${l.listenPort} ifaces=${l.localInterfaces} " +
+                        "mcast=${l.multicastJoined} txBeacons=${l.beaconsSent} rxBeacons=${l.beaconsReceived} " +
+                        "links=${l.activeLinks} err=${l.lastError.ifEmpty { "(none)" }}",
+                )
+            }
+        }.trimEnd()
     }
 
     // ------------------------------------------------------------------ engine events
@@ -1038,6 +1111,8 @@ class MeshService : Service(), ChatController {
             store.save(fresh)
             IdentityStore.markMigrated(this@MeshService)
             engine.resetIdentity(fresh)
+            lan.stop()
+            lan.start()
             geo.reset(fresh.nostrSeed)
             geoJoinedStore.delete()
             synchronized(geoBookmarks) { geoBookmarks.clear() }

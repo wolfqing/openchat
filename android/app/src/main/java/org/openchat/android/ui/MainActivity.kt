@@ -135,8 +135,9 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         org.openchat.android.app.ChatRepository.foreground = true
         refreshPermissionState()
-        if (onboarded.value && !missingPermissions.value && org.openchat.android.app.ChatRepository.controller == null) {
-            MeshService.start(this)
+        if (onboarded.value && !missingPermissions.value) {
+            val ctrl = org.openchat.android.app.ChatRepository.controller
+            if (ctrl == null) MeshService.start(this) else ctrl.refreshMeshDiscovery()
         }
         org.openchat.android.app.AppUpdater.onHostResume(this)
     }
