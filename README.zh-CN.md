@@ -14,9 +14,11 @@
 [![Android 8.0+](https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white)](android/README.md)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?logo=kotlin&logoColor=white)](android/)
 [![Protocol: bitchat wire format](https://img.shields.io/badge/protocol-bitchat%20wire%20format-blue)](docs/protocol-spec.md)
+[![Reddit: r/openchatapp](https://img.shields.io/badge/Reddit-r%2Fopenchatapp-FF551A?logo=reddit&logoColor=white)](https://www.reddit.com/r/openchatapp/)
 [![Status: preview](https://img.shields.io/badge/status-preview-yellow)](#现状)
 
 [**下载 APK**](https://github.com/wolfqing/openchat/releases/latest) ·
+[Reddit 社区](https://www.reddit.com/r/openchatapp/) ·
 [协议规范](docs/protocol-spec.md) ·
 [变更日志](CHANGELOG.md) ·
 [路线图](docs/roadmap.md) ·
